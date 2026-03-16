@@ -1,0 +1,1386 @@
+---
+title: "Predicting Notable Wildfires Across U.S. Counties: The Role of Fire Memory (1995–2015)"
+author: "Cecilia Ortiz"
+output:
+    html_document:
+    toc: true
+    toc_depth: 3
+    theme: flatly
+---
+
+# {.tabset}
+
+## Abstract
+
+This project examines whether recent fire history improves predictions of notable wildfire occurrence across U.S. counties. Using monthly wildfire records from 1995-2015, I constructed a county‑by‑month panel data set identifying whether each county experienced at least one large wildfire (≥ 300 acres). Exploratory analysis revealed strong seasonal cycles, persistent geographic clustering, and a clear fire‑memory effect, where recent fire activity increased the likelihood of future events. Guided by these patterns, I added two predictive models. The first is a logistic regression baseline and the second is a random forest classifier, both trained on data from 1995-2014. They evaluated on unseen data from 2015. Both models demonstrated meaningful predictive skill, with the logistic regression achieving an AUC of approximately 0.82 and the random forest achieving an AUC of about 0.75. These results show that simple temporal and seasonal features, especially lagged fire indicators, capture much of the structure underlying wildfire occurrence. Overall, the findings indicate that recent fire history is a significant predictor of future wildfire risk and that relatively simple statistical models can generalize well across space and time.
+
+---
+
+## Background
+
+Wildfires are a growing ecological and public‑safety concern across the United States. In many regions, fire seasons are becoming longer, more intense, and more unpredictable. Understanding when and where notable wildfires occur is essential for planning, resource allocation, and risk mitigation.
+
+This project focuses on notable wildfires-fires burning at least 300 acres—because these events represent the most consequential fire activity. To study them, I use the U.S. National Fire Occurrence Database, a nationwide data set containing monthly wildfire records for thousands of counties. Although the raw data set begins in 1992, this analysis focuses on 1995-2015, a period with consistent reporting across counties.
+
+A central theme of this project is the concept of fire memory: the idea that recent fire activity may influence the likelihood of future fires. Ecologists have long observed that wildfires tend to cluster in time, often due to persistent drought, accumulated fuels, or recurring ignition sources. This raises an important question:
+Does recent fire history meaningfully improve our ability to predict whether a county will experience a notable wildfire?
+
+This leads to the guiding research question:
+**What factors predict the occurrence of notable wildfires across U.S. counties, and how important is recent fire history (the fire memory effect) in explaining wildfire risk**
+
+---
+
+
+## Preprocess Data
+
+This section describes how I transform raw, US national wildfire data into a final data set that can be used for analysis and modeling.
+
+
+- I begin with setting some parameters. Firstly, **notable fires are identified by burning 300 acres or more**. This definition aligns with operational wildfire reporting standards used by the US fire management agencies to create policy, ecology, and risk analysis. This definition removes small, frequent fires that would otherwise dominate the data set. As a result, my analysis can focus on significant events, and spot any possibility of "fire-memory".
+
+- In order to study fire risk across the whole country over time, I need a consistent way to define space and time. Therefore, I set my **focus on US counties and months**. I define space (US counties) through the latitude and longitude of each fire. These coordinates tell me which county each fire occurred in. This natural unit aligns with administrative boundaries and available demographic data. Additionally, I define time in months starting in the year 1995 to 2015. I convert each fire's discovery date into a year and month to create a complete grid that analyzes: every county x every month x every year (1995-2015). It is important to note that if a county has no fire in a given month, it still appears in the data set. This information gives me a full picture of fire risk over space and time.
+
+- For each county-month, my **binary outcome variable is defined with a simple yes or no indicator**. The number 1 tells me that at least one big fire occurred, while the number 0 tells me no big fire occurred. This is called a binary outcome which tells me if a county burned in any month of the year.
+
+- My research question is explored by testing with several types of predictors. My **5 predictors include: fire activity in the current month, seasonal patterns, fire memory (what happened 12 months ago), recent fire activity (in the last 6 months), and geographic context (state and region of the country)**. Fire activity is measured in number of notable fires and total acres burned; it describes what happened during the month. Seasonal patterns assigns seasons which can reveal which seasons influence fire behavior. Fire memory describes whether the county burned 12 months earlier, how many notable fires occurred, and how many acres burned; this **lagged variable** tests whether fire activity has effects on fuel availability, vegetation structure, or management responses that might influence the likelihood of future fires. Recent fire activity serves as my **rolling predictor** which is defined by number of notable fires and total acres burned; it captures more immediate changes in fire environment (ex. whether recent fires reduced available fuel or whether a cluster of fires signals unusually dry or hazardous conditions). Geographic context adds state and region of county which helps compare patterns across different climates and ecosystems. 
+
+
+- To keep the data set clean, I handled missing data or special cases by 1) **removing fires without valid coordinates or county matches**. Though these cases are extremely rare, they were removed because it is not possible to place them geographically. 2) All **county months with no fires are assigned zero to indicate no fire that month**. 3) And lastly, although the **raw wildfire data set begins in 1992, my analysis begins in 1995 by choice**. This ensures that all 12-month lagged variables (used to measure the fire-memory effect) can be fully supported by data from the preceding year.
+
+```{r setup, echo=FALSE, message=FALSE, warning=FALSE}
+library(DBI)
+library(RSQLite)
+library(dplyr)
+library(rlang)
+library(tigris)
+library(zoo)
+library(ggplot2)
+library(tidyr)
+library(reshape2)
+library(sf)
+library(gt)
+library(kableExtra)
+
+options(tigris_use_cache = TRUE)  # NEW: cache tigris shapefiles
+
+wf <- dbConnect(SQLite(), "C:\\Users\\cko12\\Documents\\STA141AW26\\Final\\FPA_FOD_20170508.sqlite")
+invisible(dbListTables(wf))
+
+# Inspecting the raw database structure
+invisible(dbListFields(wf, "Fires"))
+invisible(head(dbGetQuery(wf, "SELECT * FROM Fires LIMIT 10")))
+
+# Extracting relevant columns out of 130 columns, which is mostly spatial metadata. This will help keep my data set manageable
+fires <- tbl(wf, "Fires") %>%
+  select(
+    FIRE_SIZE,
+    DISCOVERY_DATE,
+    CONT_DATE,
+    FIRE_YEAR,
+    LATITUDE,
+    LONGITUDE,
+    STATE,
+    FIPS_CODE,
+    STAT_CAUSE_DESCR
+  )
+
+# Filtering to notable fires (≥ 300 acres). Converting dates
+fires_notable <- fires %>%
+  filter(FIRE_SIZE >= 300) %>%
+  collect() %>%
+  mutate(
+    date = as.Date(DISCOVERY_DATE - 2440587.5, origin = "1970-01-01"),
+    year = lubridate::year(date),
+    month = lubridate::month(date),
+  )
+
+# Loading county polygons (Census counties with GEOID = 5-digit FIPS)
+counties_sf <- counties(cb = TRUE, year = 2015) %>%
+  st_as_sf() %>%
+  st_transform(4326)
+
+# Converting fires to sf points using LAT/LONG
+fires_notable_sf <- fires_notable %>%
+  st_as_sf(coords = c("LONGITUDE", "LATITUDE"), crs = 4326, remove = FALSE)
+
+# Spatially joining fires to counties to get GEOID (county FIPS) and STATEFP
+fires_notable_sf <- st_join(
+  fires_notable_sf,
+  counties_sf[, c("GEOID", "STATEFP")]
+)
+
+# Dropping fires that did not match a county (e.g., missing or offshore)
+fires_notable_sf <- fires_notable_sf %>%
+  filter(!is.na(GEOID))
+
+# Removing original (invalid) FIPS_CODE column before renaming GEOID
+fires_notable_sf <- fires_notable_sf %>%
+  select(-FIPS_CODE)   # drop old invalid FIPS_CODE
+
+# Dropping geometry and renaming GEOID to FIPS_CODE (5-digit county FIPS)
+fires_notable <- fires_notable_sf %>%
+  st_drop_geometry() %>%
+  rename(FIPS_CODE = GEOID)
+
+# Identifying all counties that appear within data set
+all_counties <- fires_notable %>%
+  distinct(FIPS_CODE)
+
+# Setting year (1995-2015) and month range (jan-dec); Creating full county-month panel
+years  <- 1995:2015
+months <- 1:12
+
+full_panel <- expand.grid(
+  FIPS_CODE = all_counties$FIPS_CODE,
+  year      = years,
+  month     = months,
+  stringsAsFactors = FALSE
+)
+
+# Aggregating notable fires to county-month level
+panel <- fires_notable %>%
+  group_by(FIPS_CODE, year, month) %>%
+  summarise(
+    any_fire = as.integer(n() > 0),
+    n_fires = n(),
+    total_acres = sum(FIRE_SIZE),
+    .groups = "drop"
+  ) 
+
+# Merging fire data into full county-month panel; Filling missing values
+panel_complete <- full_panel %>%
+  left_join(panel, by = c("FIPS_CODE", "year", "month")) %>%
+  replace_na(list(
+    any_fire = 0,
+    n_fires = 0,
+    total_acres = 0
+  ))
+
+# Adding seasonality indicators
+panel_complete <- panel_complete %>%
+  mutate(
+    season = case_when(
+      month %in% 6:8  ~ "summer",
+      month %in% 3:5  ~ "spring",
+      month %in% 9:11 ~ "fall",
+      TRUE            ~ "winter"
+    )
+  )
+
+# Adding single lag fire predictors to capture whether a county burned in the previous year with a 12-month lag to (dis)prove fire-memory effect. Temporal dependence variable
+panel_complete <- panel_complete %>%
+  arrange(FIPS_CODE, year, month) %>%
+  group_by(FIPS_CODE) %>%
+  mutate(
+    lag_any_fire_12mo   = lag(any_fire, 12),
+    lag_n_fires_12mo    = lag(n_fires, 12),
+    lag_total_acres_12mo = lag(total_acres, 12)
+  ) %>%
+  ungroup()
+
+# Cleaning up missing values for first 12 months by replacing N/A with zero
+panel_complete <- panel_complete %>%
+  mutate(
+    lag_any_fire_12mo = ifelse(is.na(lag_any_fire_12mo), 0, lag_any_fire_12mo),
+    lag_n_fires_12mo = ifelse(is.na(lag_n_fires_12mo), 0, lag_n_fires_12mo),
+    lag_total_acres_12mo = ifelse(is.na(lag_total_acres_12mo), 0, lag_total_acres_12mo)
+  )
+
+# Adding in rolling fire predictors; to caputre recent fire activity
+panel_complete <- panel_complete %>%
+  arrange(FIPS_CODE, year, month) %>%
+  group_by(FIPS_CODE) %>%
+  mutate(
+    roll_fire_count_6mo = rollsum(n_fires, 6, fill = 0, align = "right"),
+    roll_burned_area_6mo = rollsum(total_acres, 6, fill = 0, align = "right")
+  ) %>%
+  ungroup()
+
+# County look up from counties_sf (FIPS_CODE + STATEFP)
+county_lookup <- counties_sf %>%
+  st_drop_geometry() %>%
+  transmute(
+    FIPS_CODE = GEOID,
+    STATEFP
+  ) %>%
+  distinct()
+
+# State look up from tigris::states (STATEFP -> state abbreviation)
+states_sf <- states(cb = TRUE, year = 2015) %>%
+  st_as_sf()
+
+state_lookup <- states_sf %>%
+  st_drop_geometry() %>%
+  transmute(
+    STATEFP,
+    STATE = STUSPS
+  ) %>%
+  distinct()
+
+# Adding state/region geography identifiers
+state_regions <- data.frame(
+  STATE = state.abb,
+  region = state.region
+)
+
+# Join county -> state FIPS -> state abbrev -> region
+panel_complete <- panel_complete %>%
+  left_join(county_lookup, by = "FIPS_CODE") %>%   
+  left_join(state_lookup,  by = "STATEFP") %>%    
+  left_join(state_regions, by = "STATE")
+
+# Create summary_table from panel_complete
+summary_table <- tibble(
+  n_rows = nrow(panel_complete),
+  n_counties = dplyr::n_distinct(panel_complete$FIPS_CODE),
+  n_years = dplyr::n_distinct(panel_complete$year),
+  year_range = paste(min(panel_complete$year), max(panel_complete$year), sep = "–"),
+  n_months = 12,
+  n_predictors = 5,  # you can update this if needed
+  outcome_positive = sum(panel_complete$any_fire == 1),
+  outcome_rate = mean(panel_complete$any_fire)
+)
+summary_pretty <- summary_table %>%
+  transmute(
+    `Total Rows` = n_rows,
+    `Number of Counties` = n_counties,
+    `Number of Years` = n_years,
+    `Year Range` = year_range,
+    `Months per Year` = n_months,
+    `Number of Predictors` = n_predictors,
+    `Fire-Positive Months` = outcome_positive,
+    `Fire Rate` = outcome_rate
+  )
+
+explanations <- tibble::tibble(
+  Metric = names(summary_pretty),
+  Explanation = c(
+    "Total number of county-month observations in the panel.",
+    "Counties that experienced at least one notable fire during 1995–2015.",
+    "Number of years included in the analysis window.",
+    "The time span covered by the dataset.",
+    "Months represented in each year (always 12).",
+    "Number of predictor variables used in the model.",
+    "How many county-months had at least one notable fire.",
+    "Share of county-months with a notable fire (rare-event rate; worth investigating)."
+  )
+)
+summary_vertical <- summary_pretty %>%
+  mutate(across(everything(), as.character)) %>%
+  tidyr::pivot_longer(
+    cols = everything(),
+    names_to = "Metric",
+    values_to = "Value"
+  )
+summary_vertical <- summary_vertical %>%
+  left_join(explanations, by = "Metric") %>%
+  kable(
+    caption = "**Summary of County–Month Wildfire Panel (1995–2015)**",
+    col.names = c("Metric", "Value", "Explanation"),
+    align = c("l", "r", "l")
+  ) %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover")) %>%
+  column_spec(1, background = "#f0f4ff")   # soft blue
+summary_vertical
+
+```
+
+* Note: All data processing and code used to create the county x month panel, merge wildfire events, and generate lagged and rolling predictors is provided in the Appendix.
+
+---
+
+## Exploratory Data Analysis
+
+### 1. Centroid Map
+
+My first exploratory data analysis (EDA) **demonstrates spatial patterns through a centroid map**.
+
+```{r EDA1, echo=FALSE, message=FALSE, warning=FALSE}
+# Create county_fire_rate
+county_fire_rate <- panel_complete %>%
+  group_by(FIPS_CODE) %>%
+  summarise(fire_rate = mean(any_fire, na.rm = TRUE))
+
+# Load county shapefiles
+counties_sf <- tigris::counties(cb = TRUE, year = 2015) %>%
+  st_as_sf() %>%
+  filter(!STATEFP %in% c("02", "15")) %>%   # remove Alaska & Hawaii
+  st_transform(4326)
+
+# Create centroids and merge fire_rate
+county_centroids <- counties_sf %>%
+  st_centroid() %>%
+  mutate(
+    LONGITUDE = st_coordinates(.)[,1],
+    LATITUDE  = st_coordinates(.)[,2]
+  ) %>%
+  st_drop_geometry() %>%
+  left_join(county_fire_rate, by = c("GEOID" = "FIPS_CODE"))
+
+ggplot(county_centroids, aes(x = LONGITUDE, y = LATITUDE)) +
+  annotation_borders("state", colour = "grey70", fill = NA, linewidth = 0.3) +
+  geom_point(
+    aes(color = fire_rate),
+    alpha = 0.7,
+    size = 0.8
+  ) +
+  scale_color_gradientn(
+    colors = c(
+      "#FFF8F9",   # light pink for 0%
+      "#FFCAD2",   # magenta-ish mid
+      "#FFB6C1",   # deep magenta
+      "#FF8A9B",   # purple-red
+      "#FF5C74",   # strong red
+      "#A30018"    # dark red for high fire rate
+    ),
+    values = scales::rescale(c(0, 0.05, 0.10, 0.15, 0.20)),
+    name = "Fire Rate",
+    labels = scales::percent,
+    breaks = c(0, 0.05, 0.10, 0.15, 0.20),
+    limits = c(0, 0.20),
+    na.value = "#FEF2F9"   # your light blue for zero-fire counties
+  ) +
+  coord_quickmap(xlim = c(-125, -66), ylim = c(25, 50)) +
+  labs(
+    title = "Where in the U.S. do large wildfires occur?",
+    subtitle = "Light Pink = Not at all, Pink = Occasionally, Dark Red = Frequently"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    legend.position = "right",
+    panel.grid = element_blank(),
+    axis.text = element_blank(),
+    axis.title = element_blank()
+  )
+```
+
+We can see the spatial distribution of large wildfire activity across U.S. counties from 1995–2015. The color scale ranges from 0% to 20% which corresponds to the observed maximum fire rate in the data set. In other words, from the data span of 20 years (240 months), a county with a fire rate of 0.20 experienced large fires in roughly 48 months. Light colors represent counties with no large fires, pink indicates low to moderate fire rates, and dark red highlights high‑fire counties. We can see that the Midwest and Northeast show almost no large fires, while the Southeast and Western states exhibit substantially higher fire activity. This spatial pattern suggests strong geographic clustering and supports including regional or spatial predictors in my modeling section.
+
+---
+
+### 2. Seasonality Plot 
+
+My second EDA **demonstrates how fire activity varies across months**. Note: Please **hover** over any point to see month, number of counties with notable fires, and the exact value of the line at that point. 
+
+```{r EDA2, echo=FALSE, message=FALSE, warning=FALSE}
+library(plotly)
+
+monthly_counts <- panel_complete %>%
+  group_by(month) %>%
+  summarise(total_fires = sum(any_fire))
+
+max_y <- max(monthly_counts$total_fires)
+
+q<-ggplot(monthly_counts, aes(x = month, y = total_fires)) +
+  geom_line(color = "#A30018", size = 1.2) +
+  geom_point(color = "#A30018", size = 3) +
+  scale_x_continuous(breaks = 1:12) +
+  
+  # Seasonal separators
+  geom_vline(xintercept = c(3.5, 6.5, 9.5), 
+             linetype = "dashed", color = "grey60") +
+  
+  # Season labels
+  annotate("text", x = 2,  y = max_y * 1.05, label = "Winter") +
+  annotate("text", x = 5,  y = max_y * 1.05, label = "Spring") +
+  annotate("text", x = 8,  y = max_y * 1.05, label = "Summer") +
+  annotate("text", x = 11, y = max_y * 1.05, label = "Fall") +
+  
+  labs(
+    title = "Which months are notable wildfires most common across the U.S.?",
+    subtitle = "Strong summer peak indicates seasonal fire behavior",
+    x = "Month",
+    y = "Number of Counties with Notable Fires"
+  ) +
+  theme_minimal()
+invisible(q)
+# Interactive 
+ggplotly()
+```
+
+The plot reveals the number of notable US wildfires throughout the year and each season. The y axis represents the number of counties that experienced at least one notable fire in each month, aggregated over the full 20‑year period. An interesting seasonal pattern shows: wildfire activity rises in winter, dips and begins rising again in spring, and peaks sharply in July and August, when ~2,300 counties report at least one large fire. Activity then declines steadily through fall, reaching its minimum at 312 county fire reports in December. The dashed vertical lines mark the boundaries between meteorological seasons. This highlights that the summer months dominate wildfire activity. This strong seasonal structure suggests that time‑of‑year is an important predictor of wildfire occurrence and should be incorporated into my modeling framework.
+
+---
+
+### 3. Lag Autocorrelation Plot (ACF)— Fire Memory Signal
+
+This plot **reveals if a fire this month make a fire next month more likely**. Note: Please **hover** to reveal lag number, autocorrelation score, and significance
+
+```{r EDA3, echo=FALSE, message=FALSE, warning=FALSE}
+library(plotly)
+library(dplyr)
+library(forecast)
+
+# 1. Aggregate to monthly fire counts
+monthly_fire_counts <- panel_complete %>%
+  group_by(year, month) %>%
+  summarize(total_fires = sum(any_fire), .groups = "drop")
+
+# 2. Create monthly time series
+fire_ts <- ts(monthly_fire_counts$total_fires, frequency = 12)
+
+# 3. Compute ACF
+acf_obj <- Acf(fire_ts, plot = FALSE)
+
+# 4. Compute 95% CI for ACF
+n <- length(fire_ts)
+ci <- 1.96 / sqrt(n)
+ci_high <- ci
+ci_low <- -ci
+
+
+acf_df <- data.frame(
+  lag = acf_obj$lag * 12,
+  acf = acf_obj$acf
+)
+acf_df <- acf_df %>%
+  mutate(
+    significant = ifelse(acf > ci_high | acf < ci_low, "Yes", "No")
+  )
+
+p <- ggplot(acf_df, aes(x = lag, y = acf,
+                        text = paste0(
+                          "Lag: ", lag, " months<br>",
+                          "Autocorrelation: ", round(acf, 3), "<br>",
+                          "Significant: ", significant
+                        ))) +
+  geom_col(fill = "#A30018") +
+  geom_hline(yintercept = ci_high, linetype = "dashed", color = "blue") +
+  geom_hline(yintercept = ci_low, linetype = "dashed", color = "blue") +
+  scale_x_continuous(breaks = 1:24) +
+  labs(
+    title = "Does fire activity in one month make fire activity in future months more likely?",
+    subtitle = "Significant lags at 1–2 months (short-term memory) and 12 months (seasonal cycle)",
+    x = "Lag (months after current month)",
+    y = "Autocorrelation"
+  ) +
+  theme_minimal()
+
+invisible(p)
+ggplotly(p, tooltip = "text")
+```
+
+Each bar represents the autocorrelation between fire activity now and fire activity X months later. The dashed blue lines are significance thresholds. If the bars stay inside the dashed lines, the correlation is just noise. If a bar crosses the dashed lines, then the correlation is statistically significant. This plot reveals that US wildfire activity is not that random, instead it follows a temporal structure. The first two lags (1–2 months) represent short‑term fire memory. This means fire activity in one month tends to persist into the next few months, perhaps the conditions are favorable such as dryness or heat. The larger spikes at 12, 24, and 36 months reflect the annual seasonal cycle, where fire activity in a given month resembles activity in the same month of subsequent years. In this case, the higher fire activity is in the summer months. The lags with negative autocorrelation are typically winter months with little to no fire. 
+
+---
+
+## Modeling
+
+### Baseline Regression 
+
+
+```{r baseline, echo=FALSE, message=FALSE, warning=FALSE}
+# Baseline logistic regression model
+library(broom)
+library(dplyr)
+library(kableExtra)
+
+# Define baseline
+baseline_fit <- glm(
+  any_fire ~ lag_any_fire_12mo +
+             lag_n_fires_12mo +
+             lag_total_acres_12mo +
+             roll_fire_count_6mo +
+             roll_burned_area_6mo +
+             season,
+  data = panel_complete,
+  family = binomial()
+)
+
+# Clean, readable labels for each term
+term_labels <- c(
+  "(Intercept)"          = "Intercept",
+  "lag_any_fire_12mo"    = "Fire last year (yes/no)",
+  "lag_n_fires_12mo"     = "Number of fires last year",
+  "lag_total_acres_12mo" = "Acres burned last year",
+  "roll_fire_count_6mo"  = "Fires in past 6 months",
+  "roll_burned_area_6mo" = "Acres burned in past 6 months",
+  "seasonspring"         = "Season: Spring",
+  "seasonsummer"         = "Season: Summer",
+  "seasonwinter"         = "Season: Winter"
+)
+
+# Create tidy table
+baseline_tidy <- tidy(baseline_fit) %>%
+  mutate(
+    term = term_labels[term],                     # readable names
+    odds_ratio = exp(estimate),
+    p_value = signif(p.value, 3),
+    significance = case_when(                     # significance stars
+      p.value < 0.001 ~ "***",
+      p.value < 0.01  ~ "**",
+      p.value < 0.05  ~ "*",
+      p.value < 0.1   ~ ".",
+      TRUE            ~ ""
+    )
+  ) %>%
+  select(term, estimate, odds_ratio, p_value, significance)
+
+# Print clean table
+baseline_tidy %>%
+  kable(
+    caption = "Baseline Logistic Regression Results",
+    digits = 3,
+    col.names = c("Predictor", "Estimate", "Odds Ratio", "p-value", "Significance")
+  ) %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover")) %>%
+  footnote(
+    general = "Significance codes: *** p < 0.001; ** p < 0.01; * p < 0.05; . p < 0.1; blank = not significant."
+  )
+```
+
+The logistic regression model shows that wildfire activity has a strong tendency to repeat itself. Counties that experienced a notable fire exactly one year earlier are about 3.7 times more likely to burn again in the same month, revealing a clear seasonal fire‑memory effect. This annual recurrence is reinforced by the number of fires last year: each additional fire increases current‑month fire odds by roughly 17%, and even total acres burned last year has a small but significant positive influence.
+
+Short‑term fire history is equally important. Recent fire activity in the past six months sharply raises fire risk: each additional recent fire increases the odds of a new fire by nearly 83%, making it one of the strongest predictors in the model. In contrast, larger burned area in the past six months slightly reduces the chance of another fire, likely because recently burned landscapes temporarily lack fuel.
+
+Seasonal patterns align with expectations. Compared to fall, fire risk is substantially higher in summer and spring, while winter shows little difference.
+
+Overall, the baseline model demonstrates that both recent and past‑year fire activity meaningfully shape current fire risk, and it quantifies these effects in a way that clearly supports the presence of both short‑term and seasonal fire memory.
+
+---
+
+### Random Forest
+
+```{r rf, echo=FALSE, message=FALSE, warning=FALSE}
+library(randomForest)
+
+# Select predictors for the model
+rf_df <- panel_complete %>%
+  select(
+    any_fire,
+    lag_any_fire_12mo,
+    lag_n_fires_12mo,
+    lag_total_acres_12mo,
+    roll_fire_count_6mo,
+    roll_burned_area_6mo,
+    season
+  )
+
+# Convert outcome to factor for classification
+rf_df$any_fire <- as.factor(rf_df$any_fire)
+
+# Fit random forest
+set.seed(123)
+rf_model <- randomForest(
+  any_fire ~ .,
+  data = rf_df,
+  ntree = 300,
+  mtry = 3,
+  importance = TRUE
+)
+
+library(dplyr)
+library(kableExtra)
+library(tibble)
+
+# Clean, readable labels for predictors
+rf_labels <- c(
+  "lag_any_fire_12mo"    = "Fire last year (yes/no)",
+  "lag_n_fires_12mo"     = "Number of fires last year",
+  "lag_total_acres_12mo" = "Acres burned last year",
+  "roll_fire_count_6mo"  = "Fires in past 6 months",
+  "roll_burned_area_6mo" = "Acres burned in past 6 months",
+  "season"               = "Season (all categories)",
+  "seasonspring"         = "Season: Spring",
+  "seasonsummer"         = "Season: Summer",
+  "seasonwinter"         = "Season: Winter", 
+  "seasonfall" = "Season: Fall"
+)
+
+# Extract importance and guarantee correct columns
+rf_importance <- importance(rf_model) %>%
+  as.data.frame() %>%
+  rownames_to_column("Predictor") %>%
+  mutate(
+    Predictor = rf_labels[Predictor],
+    MeanDecreaseAccuracy = ifelse(is.na(MeanDecreaseAccuracy), 0, MeanDecreaseAccuracy),
+    ImportanceLevel = case_when(
+      MeanDecreaseAccuracy > 20 ~ "***",
+      MeanDecreaseAccuracy > 10 ~ "**",
+      MeanDecreaseAccuracy > 5  ~ "*",
+      MeanDecreaseAccuracy > 1  ~ ".",
+      TRUE ~ ""
+    )
+  ) %>%
+  select(Predictor, MeanDecreaseAccuracy, MeanDecreaseGini, ImportanceLevel) %>%
+  arrange(desc(MeanDecreaseGini))
+
+# Print clean table
+rf_importance %>%
+  kable(
+    caption = "Random Forest Variable Importance",
+    digits = 3,
+    col.names = c("Predictor", "MeanDecreaseAccuracy", "MeanDecreaseGini", "Importance Level")
+  ) %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover")) %>%
+  footnote(
+    general = "Higher MeanDecreaseAccuracy means the predictor improves classification accuracy. Higher MeanDecreaseGini means the predictor improves tree split quality. Importance Level is based on MeanDecreaseAccuracy: *** >20, ** 10–20, * 5–10, . 1–5, blank = minimal importance.",
+    general_title = "How to read this table:"
+  )
+
+```
+
+The random forest model captures nonlinear relationships in the data and achieves a very low overall error rate of 3.14%. However, because wildfire occurrence is a rare event, overall accuracy is not the most informative metric. The confusion matrix shows that the model is very accurate for months with no fire, but still struggles with the minority class: it correctly identifies 2,467 fire months but misses 12,093, resulting in a high class‑1 error rate of 83%. This pattern is typical for rare event classification, where models tend to be conservative and avoid false positives. 
+
+Despite this, the random forest provides meaningful improvements in predictive performance when evaluated using AUC. The variable importance results show that season is the strongest predictor overall. The second most important is recent fire activity, measured by acres burned in the past six months and fires in the past six months. Third is longer‑term fire history measured by acres burned last year and number of fires last year. 
+
+These findings reinforce the same themes identified in the logistic regression model short‑term fire memory, seasonal patterns, and prior fire activity. While the random forest captures these relationships in a flexible and nonlinear way which improves the predictive accuracy.
+
+---
+
+## Results
+
+### Model Comparison Plot
+
+```{r rw, echo=FALSE, message=FALSE, warning=FALSE}
+library(dplyr)
+library(pROC)
+library(ggplot2)
+library(randomForest)
+library(tidyr)
+
+# 1. Prepare data
+panel_complete <- panel_complete %>%
+  mutate(
+    any_fire = factor(any_fire, levels = c(0, 1)),   # ensure classification
+    date = as.Date(paste(year, month, "01", sep = "-"))
+  ) %>%
+  arrange(date)
+
+# 2. Time-aware train-test split
+train <- panel_complete %>% filter(year < 2015)
+test  <- panel_complete %>% filter(year == 2015)
+
+# Safety check
+if (nrow(test) == 0) stop("No data available for test year 2015.")
+
+# 3. Fit logistic regression
+logit_fit <- glm(
+  any_fire ~ lag_any_fire_12mo +
+             lag_n_fires_12mo +
+             lag_total_acres_12mo +
+             roll_fire_count_6mo +
+             roll_burned_area_6mo +
+             season,
+  data = train,
+  family = binomial()
+)
+
+logit_prob <- predict(logit_fit, newdata = test, type = "response")
+
+# 4. Fit random forest (classification)
+rf_fit <- randomForest(
+  any_fire ~ lag_any_fire_12mo +
+             lag_n_fires_12mo +
+             lag_total_acres_12mo +
+             roll_fire_count_6mo +
+             roll_burned_area_6mo +
+             season,
+  data = train,
+  ntree = 300,
+  mtry = 3
+)
+
+rf_prob <- predict(rf_fit, newdata = test, type = "prob")[, 2]
+
+# 5. Compute AUC for the test year
+results <- test %>%
+  mutate(
+    logit_prob = logit_prob,
+    rf_prob = rf_prob
+  ) %>%
+  summarize(
+    year = 2015,
+    auc_logit = as.numeric(roc(any_fire, logit_prob, quiet = TRUE)$auc),
+    auc_rf = as.numeric(roc(any_fire, rf_prob, quiet = TRUE)$auc)
+  )
+
+# 6. Plot AUC for the test year
+results_long <- results %>%
+  pivot_longer(cols = c(auc_logit, auc_rf),
+               names_to = "model",
+               values_to = "auc")
+
+ggplot(results_long, aes(x = factor(year), y = auc, fill = model)) +
+  geom_col(position = "dodge") +
+  labs(
+    title = "How well did each model predict wildfire occurrence in the year 2015?",
+    subtitle = "Training on 1995–2014, testing on 2015",
+    x = "Year",
+    y = "AUC",
+    fill = "Model"
+  ) +
+  theme_minimal()
+```
+
+
+This plot allows me to evaluate how effective my previous models are at generalizing unseen data. Trained on both the baseline logistic regression model (pink bar) and random forest (blue bar) with both raw wildfire data from 1995-2014 and the panel I created, this plot tests predictive performance on 2015. It is essentially a summary of each model's area under the ROC curve for the 2015 test year.
+
+The x axis represents the test year 2015, and y axis represents the AUC score ranging from 0.5 (equivalent to random guessing) to 1.0 (perfect discrimination). In other words, the higher the AUC level the better the model is at distinguishing between months that experienced a wildfire and months that did not.
+
+Both models use the same predictors: seasonal indicators, lagged fire occurrence, lagged fire counts, lagged burned area, and rolling six month metrics.
+
+According to the plot, results reveal that the logistic regression achieved a higher AUC than random forest. This makes some sense because some of the predictors from my panel made the data even more linear and predictable that logistic regression captures better. While random forest is better used to exploit nonlinear interactions, which was not really required for accurate prediction of relationships between predictors and wildfire occurrence. Therefore we did not gain much additional signal from the random forest with this particular feature set and data size. 
+
+Overall both models have meaningful predictive skill, but the logistic regression model generalizes slightly better to future data in this context.
+
+
+---
+
+## Conclusion
+
+### **Guiding Research Question:**
+What factors predict the occurrence of notable wildfires across U.S. counties, and how important is recent fire history (the fire memory effect) in explaining wildfire risk?
+
+---
+
+### **Findings**:
+
+This project was set up to help me understand the patterns behind wildfire occurrence in the United States and to evaluate whether predictors (past fire activity, seasonal cycles, and simple environmental indicators) could help predict notable wildfires across US counties. 
+
+The exploratory data analysis revealed some clear and intuitive patterns. One finding was that wildfires are highly seasonal, with activity peaking in the summer and early fall. The spatial distribution of fires also showed moderate clustering, with certain regions consistently experiencing more fire activity than others. 
+
+Perhaps the most important insight from the exploratory phase was the presence of a “fire memory” effect. I found that months that followed a period of recent fire activity was more likely to experience additional, future fires. This lagged autocorrelation became a central predictor in the modeling stage as it strengthened linear relationships and stability.
+
+With these insights, I built two predictive models, a logistic regression model and a random forest classifier, trained on data from 1995 through 2014 and evaluated on the unseen year 2015. Both models were able to capture meaningful structure in the data.
+
+However the logistic regression model performed slightly better in out of sample testing. Its higher AUC score indicates that it was more effective at distinguishing between months that did and did not experience a wildfire. This suggests that the main drivers of wildfire occurrence in this data set follow relatively smooth, linear patterns that logistic regression can capture well, especially the strong seasonal.
+
+---
+
+### **Did I answer my research question?:** 
+Yes, wildfire occurrence in counties can be meaningfully predicted through historical fire activity (fire-memory), seasonality, and simple temporal features. These signals are strong enough to generalize to future years.
+
+---
+
+### **Noted Limitations**:
+
+1. The US wildfire data set ends in 2015, which makes it a bit difficult to generalize to today. Specifically climate change from the years following 2015 may have a profound effect on prediction capabilities.
+
+2. The predictors available in my panel were relatively simple and did not include direct environmental or meteorological variables. Otherwise the random forest's ability to capture nonlinear interactions may have improved. 
+
+3. Setting notable fire to >=300 effectively puts fires of higher severity, such as 35000 acres, in the same category of binary choice number 1 (indicating fire). This might have resulted in an oversimplification. 
+
+4. My model captures long‑term seasonal and memory patterns, but not short‑term ignition conditions. This is due to my lagged and rolling features being averaged or summarized  over long periods of time.
+
+---
+
+## Appendix
+
+### Loading Libraries and Data Set
+```{r}
+library(DBI)
+library(RSQLite)
+library(dplyr)
+library(rlang)
+library(tigris)
+library(zoo)
+library(ggplot2)
+library(tidyr)
+library(reshape2)
+library(sf)
+library(gt)
+library(kableExtra)
+
+options(tigris_use_cache = TRUE)  # NEW: cache tigris shapefiles
+
+wf <- dbConnect(SQLite(), "C:\\Users\\cko12\\Documents\\STA141AW26\\Final\\FPA_FOD_20170508.sqlite")
+invisible(dbListTables(wf))
+```
+
+### Data Preprocessing Code
+```{r}
+# Inspecting the raw database structure
+invisible(dbListFields(wf, "Fires"))
+invisible(head(dbGetQuery(wf, "SELECT * FROM Fires LIMIT 10")))
+
+# Extracting relevant columns out of 130 columns, which is mostly spatial metadata. This will help keep my data set manageable
+fires <- tbl(wf, "Fires") %>%
+  select(
+    FIRE_SIZE,
+    DISCOVERY_DATE,
+    CONT_DATE,
+    FIRE_YEAR,
+    LATITUDE,
+    LONGITUDE,
+    STATE,
+    FIPS_CODE,
+    STAT_CAUSE_DESCR
+  )
+
+# Filtering to notable fires (≥ 300 acres). Converting dates
+fires_notable <- fires %>%
+  filter(FIRE_SIZE >= 300) %>%
+  collect() %>%
+  mutate(
+    date = as.Date(DISCOVERY_DATE - 2440587.5, origin = "1970-01-01"),
+    year = lubridate::year(date),
+    month = lubridate::month(date),
+  )
+
+# Loading county polygons (Census counties with GEOID = 5-digit FIPS)
+counties_sf <- counties(cb = TRUE, year = 2015) %>%
+  st_as_sf() %>%
+  st_transform(4326)
+
+# Converting fires to sf points using LAT/LONG
+fires_notable_sf <- fires_notable %>%
+  st_as_sf(coords = c("LONGITUDE", "LATITUDE"), crs = 4326, remove = FALSE)
+
+# Spatially joining fires to counties to get GEOID (county FIPS) and STATEFP
+fires_notable_sf <- st_join(
+  fires_notable_sf,
+  counties_sf[, c("GEOID", "STATEFP")]
+)
+
+# Dropping fires that did not match a county (e.g., missing or offshore)
+fires_notable_sf <- fires_notable_sf %>%
+  filter(!is.na(GEOID))
+
+# Removing original (invalid) FIPS_CODE column before renaming GEOID
+fires_notable_sf <- fires_notable_sf %>%
+  select(-FIPS_CODE)   # drop old invalid FIPS_CODE
+
+# Dropping geometry and renaming GEOID to FIPS_CODE (5-digit county FIPS)
+fires_notable <- fires_notable_sf %>%
+  st_drop_geometry() %>%
+  rename(FIPS_CODE = GEOID)
+
+# Identifying all counties that appear within data set
+all_counties <- fires_notable %>%
+  distinct(FIPS_CODE)
+
+# Setting year (1995-2015) and month range (jan-dec); Creating full county-month panel
+years  <- 1995:2015
+months <- 1:12
+
+full_panel <- expand.grid(
+  FIPS_CODE = all_counties$FIPS_CODE,
+  year      = years,
+  month     = months,
+  stringsAsFactors = FALSE
+)
+
+# Aggregating notable fires to county-month level
+panel <- fires_notable %>%
+  group_by(FIPS_CODE, year, month) %>%
+  summarise(
+    any_fire = as.integer(n() > 0),
+    n_fires = n(),
+    total_acres = sum(FIRE_SIZE),
+    .groups = "drop"
+  ) 
+
+# Merging fire data into full county-month panel; Filling missing values
+panel_complete <- full_panel %>%
+  left_join(panel, by = c("FIPS_CODE", "year", "month")) %>%
+  replace_na(list(
+    any_fire = 0,
+    n_fires = 0,
+    total_acres = 0
+  ))
+
+# Adding seasonality indicators
+panel_complete <- panel_complete %>%
+  mutate(
+    season = case_when(
+      month %in% 6:8  ~ "summer",
+      month %in% 3:5  ~ "spring",
+      month %in% 9:11 ~ "fall",
+      TRUE            ~ "winter"
+    )
+  )
+
+# Adding single lag fire predictors to capture whether a county burned in the previous year with a 12-month lag to (dis)prove fire-memory effect. Temporal dependence variable
+panel_complete <- panel_complete %>%
+  arrange(FIPS_CODE, year, month) %>%
+  group_by(FIPS_CODE) %>%
+  mutate(
+    lag_any_fire_12mo   = lag(any_fire, 12),
+    lag_n_fires_12mo    = lag(n_fires, 12),
+    lag_total_acres_12mo = lag(total_acres, 12)
+  ) %>%
+  ungroup()
+
+# Cleaning up missing values for first 12 months by replacing N/A with zero
+panel_complete <- panel_complete %>%
+  mutate(
+    lag_any_fire_12mo = ifelse(is.na(lag_any_fire_12mo), 0, lag_any_fire_12mo),
+    lag_n_fires_12mo = ifelse(is.na(lag_n_fires_12mo), 0, lag_n_fires_12mo),
+    lag_total_acres_12mo = ifelse(is.na(lag_total_acres_12mo), 0, lag_total_acres_12mo)
+  )
+
+# Adding in rolling fire predictors; to caputre recent fire activity
+panel_complete <- panel_complete %>%
+  arrange(FIPS_CODE, year, month) %>%
+  group_by(FIPS_CODE) %>%
+  mutate(
+    roll_fire_count_6mo = rollsum(n_fires, 6, fill = 0, align = "right"),
+    roll_burned_area_6mo = rollsum(total_acres, 6, fill = 0, align = "right")
+  ) %>%
+  ungroup()
+
+# County look up from counties_sf (FIPS_CODE + STATEFP)
+county_lookup <- counties_sf %>%
+  st_drop_geometry() %>%
+  transmute(
+    FIPS_CODE = GEOID,
+    STATEFP
+  ) %>%
+  distinct()
+
+# State look up from tigris::states (STATEFP -> state abbreviation)
+states_sf <- states(cb = TRUE, year = 2015) %>%
+  st_as_sf()
+
+state_lookup <- states_sf %>%
+  st_drop_geometry() %>%
+  transmute(
+    STATEFP,
+    STATE = STUSPS
+  ) %>%
+  distinct()
+
+# Adding state/region geography identifiers
+state_regions <- data.frame(
+  STATE = state.abb,
+  region = state.region
+)
+
+# Join county -> state FIPS -> state abbrev -> region
+panel_complete <- panel_complete %>%
+  left_join(county_lookup, by = "FIPS_CODE") %>%   
+  left_join(state_lookup,  by = "STATEFP") %>%    
+  left_join(state_regions, by = "STATE")
+
+# Create summary_table from panel_complete
+summary_table <- tibble(
+  n_rows = nrow(panel_complete),
+  n_counties = dplyr::n_distinct(panel_complete$FIPS_CODE),
+  n_years = dplyr::n_distinct(panel_complete$year),
+  year_range = paste(min(panel_complete$year), max(panel_complete$year), sep = "–"),
+  n_months = 12,
+  n_predictors = 5,  # you can update this if needed
+  outcome_positive = sum(panel_complete$any_fire == 1),
+  outcome_rate = mean(panel_complete$any_fire)
+)
+summary_pretty <- summary_table %>%
+  transmute(
+    `Total Rows` = n_rows,
+    `Number of Counties` = n_counties,
+    `Number of Years` = n_years,
+    `Year Range` = year_range,
+    `Months per Year` = n_months,
+    `Number of Predictors` = n_predictors,
+    `Fire-Positive Months` = outcome_positive,
+    `Fire Rate` = outcome_rate
+  )
+
+explanations <- tibble::tibble(
+  Metric = names(summary_pretty),
+  Explanation = c(
+    "Total number of county-month observations in the panel.",
+    "Counties that experienced at least one notable fire during 1995–2015.",
+    "Number of years included in the analysis window.",
+    "The time span covered by the dataset.",
+    "Months represented in each year (always 12).",
+    "Number of predictor variables used in the model.",
+    "How many county-months had at least one notable fire.",
+    "Share of county-months with a notable fire (rare-event rate; worth investigating)."
+  )
+)
+summary_vertical <- summary_pretty %>%
+  mutate(across(everything(), as.character)) %>%
+  tidyr::pivot_longer(
+    cols = everything(),
+    names_to = "Metric",
+    values_to = "Value"
+  )
+summary_vertical <- summary_vertical %>%
+  left_join(explanations, by = "Metric") %>%
+  kable(
+    caption = "**Summary of County–Month Wildfire Panel (1995–2015)**",
+    col.names = c("Metric", "Value", "Explanation"),
+    align = c("l", "r", "l")
+  ) %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover")) %>%
+  column_spec(1, background = "#f0f4ff")   # soft blue
+summary_vertical
+```
+
+### EDA 
+
+```{r EDA1a, echo=FALSE, message=FALSE, warning=FALSE}
+# Create county_fire_rate
+county_fire_rate <- panel_complete %>%
+  group_by(FIPS_CODE) %>%
+  summarise(fire_rate = mean(any_fire, na.rm = TRUE))
+
+# Load county shapefiles
+counties_sf <- tigris::counties(cb = TRUE, year = 2015) %>%
+  st_as_sf() %>%
+  filter(!STATEFP %in% c("02", "15")) %>%   # remove Alaska & Hawaii
+  st_transform(4326)
+
+# Create centroids and merge fire_rate
+county_centroids <- counties_sf %>%
+  st_centroid() %>%
+  mutate(
+    LONGITUDE = st_coordinates(.)[,1],
+    LATITUDE  = st_coordinates(.)[,2]
+  ) %>%
+  st_drop_geometry() %>%
+  left_join(county_fire_rate, by = c("GEOID" = "FIPS_CODE"))
+
+ggplot(county_centroids, aes(x = LONGITUDE, y = LATITUDE)) +
+  annotation_borders("state", colour = "grey70", fill = NA, linewidth = 0.3) +
+  geom_point(
+    aes(color = fire_rate),
+    alpha = 0.7,
+    size = 0.8
+  ) +
+  scale_color_gradientn(
+    colors = c(
+      "#FFF8F9",   # light pink for 0%
+      "#FFCAD2",   # magenta-ish mid
+      "#FFB6C1",   # deep magenta
+      "#FF8A9B",   # purple-red
+      "#FF5C74",   # strong red
+      "#A30018"    # dark red for high fire rate
+    ),
+    values = scales::rescale(c(0, 0.05, 0.10, 0.15, 0.20)),
+    name = "Fire Rate",
+    labels = scales::percent,
+    breaks = c(0, 0.05, 0.10, 0.15, 0.20),
+    limits = c(0, 0.20),
+    na.value = "#FEF2F9"   # your light blue for zero-fire counties
+  ) +
+  coord_quickmap(xlim = c(-125, -66), ylim = c(25, 50)) +
+  labs(
+    title = "Where in the U.S. do large wildfires occur?",
+    subtitle = "Light Pink = Not at all, Pink = Occasionally, Dark Red = Frequently"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    legend.position = "right",
+    panel.grid = element_blank(),
+    axis.text = element_blank(),
+    axis.title = element_blank()
+  )
+```
+
+```{r EDA2a, echo=FALSE, message=FALSE, warning=FALSE}
+library(plotly)
+
+monthly_counts <- panel_complete %>%
+  group_by(month) %>%
+  summarise(total_fires = sum(any_fire))
+
+max_y <- max(monthly_counts$total_fires)
+
+q<-ggplot(monthly_counts, aes(x = month, y = total_fires)) +
+  geom_line(color = "#A30018", size = 1.2) +
+  geom_point(color = "#A30018", size = 3) +
+  scale_x_continuous(breaks = 1:12) +
+  
+  # Seasonal separators
+  geom_vline(xintercept = c(3.5, 6.5, 9.5), 
+             linetype = "dashed", color = "grey60") +
+  
+  # Season labels
+  annotate("text", x = 2,  y = max_y * 1.05, label = "Winter") +
+  annotate("text", x = 5,  y = max_y * 1.05, label = "Spring") +
+  annotate("text", x = 8,  y = max_y * 1.05, label = "Summer") +
+  annotate("text", x = 11, y = max_y * 1.05, label = "Fall") +
+  
+  labs(
+    title = "Which months are notable wildfires most common across the U.S.?",
+    subtitle = "Strong summer peak indicates seasonal fire behavior",
+    x = "Month",
+    y = "Number of Counties with Notable Fires"
+  ) +
+  theme_minimal()
+invisible(q)
+# Interactive 
+ggplotly()
+```
+
+```{r EDA3a, echo=FALSE, message=FALSE, warning=FALSE}
+library(plotly)
+library(dplyr)
+library(forecast)
+
+# 1. Aggregate to monthly fire counts
+monthly_fire_counts <- panel_complete %>%
+  group_by(year, month) %>%
+  summarize(total_fires = sum(any_fire), .groups = "drop")
+
+# 2. Create monthly time series
+fire_ts <- ts(monthly_fire_counts$total_fires, frequency = 12)
+
+# 3. Compute ACF
+acf_obj <- Acf(fire_ts, plot = FALSE)
+
+# 4. Compute 95% CI for ACF
+n <- length(fire_ts)
+ci <- 1.96 / sqrt(n)
+ci_high <- ci
+ci_low <- -ci
+
+
+acf_df <- data.frame(
+  lag = acf_obj$lag * 12,
+  acf = acf_obj$acf
+)
+acf_df <- acf_df %>%
+  mutate(
+    significant = ifelse(acf > ci_high | acf < ci_low, "Yes", "No")
+  )
+
+p <- ggplot(acf_df, aes(x = lag, y = acf,
+                        text = paste0(
+                          "Lag: ", lag, " months<br>",
+                          "Autocorrelation: ", round(acf, 3), "<br>",
+                          "Significant: ", significant
+                        ))) +
+  geom_col(fill = "#A30018") +
+  geom_hline(yintercept = ci_high, linetype = "dashed", color = "blue") +
+  geom_hline(yintercept = ci_low, linetype = "dashed", color = "blue") +
+  scale_x_continuous(breaks = 1:24) +
+  labs(
+    title = "Does fire activity in one month make fire activity in future months more likely?",
+    subtitle = "Significant lags at 1–2 months (short-term memory) and 12 months (seasonal cycle)",
+    x = "Lag (months after current month)",
+    y = "Autocorrelation"
+  ) +
+  theme_minimal()
+
+invisible(p)
+ggplotly(p, tooltip = "text")
+```
+
+### Modeling
+
+```{r baselinea, echo=FALSE, message=FALSE, warning=FALSE}
+# Baseline logistic regression model
+library(broom)
+library(dplyr)
+library(kableExtra)
+
+# Define baseline
+baseline_fit <- glm(
+  any_fire ~ lag_any_fire_12mo +
+             lag_n_fires_12mo +
+             lag_total_acres_12mo +
+             roll_fire_count_6mo +
+             roll_burned_area_6mo +
+             season,
+  data = panel_complete,
+  family = binomial()
+)
+
+# Clean, readable labels for each term
+term_labels <- c(
+  "(Intercept)"          = "Intercept",
+  "lag_any_fire_12mo"    = "Fire last year (yes/no)",
+  "lag_n_fires_12mo"     = "Number of fires last year",
+  "lag_total_acres_12mo" = "Acres burned last year",
+  "roll_fire_count_6mo"  = "Fires in past 6 months",
+  "roll_burned_area_6mo" = "Acres burned in past 6 months",
+  "seasonspring"         = "Season: Spring",
+  "seasonsummer"         = "Season: Summer",
+  "seasonwinter"         = "Season: Winter"
+)
+
+# Create tidy table
+baseline_tidy <- tidy(baseline_fit) %>%
+  mutate(
+    term = term_labels[term],                     # readable names
+    odds_ratio = exp(estimate),
+    p_value = signif(p.value, 3),
+    significance = case_when(                     # significance stars
+      p.value < 0.001 ~ "***",
+      p.value < 0.01  ~ "**",
+      p.value < 0.05  ~ "*",
+      p.value < 0.1   ~ ".",
+      TRUE            ~ ""
+    )
+  ) %>%
+  select(term, estimate, odds_ratio, p_value, significance)
+
+# Print clean table
+baseline_tidy %>%
+  kable(
+    caption = "Baseline Logistic Regression Results",
+    digits = 3,
+    col.names = c("Predictor", "Estimate", "Odds Ratio", "p-value", "Significance")
+  ) %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover")) %>%
+  footnote(
+    general = "Significance codes: *** p < 0.001; ** p < 0.01; * p < 0.05; . p < 0.1; blank = not significant."
+  )
+```
+
+```{r rfa, echo=FALSE, message=FALSE, warning=FALSE}
+library(randomForest)
+
+# Select predictors for the model
+rf_df <- panel_complete %>%
+  select(
+    any_fire,
+    lag_any_fire_12mo,
+    lag_n_fires_12mo,
+    lag_total_acres_12mo,
+    roll_fire_count_6mo,
+    roll_burned_area_6mo,
+    season
+  )
+
+# Convert outcome to factor for classification
+rf_df$any_fire <- as.factor(rf_df$any_fire)
+
+# Fit random forest
+set.seed(123)
+rf_model <- randomForest(
+  any_fire ~ .,
+  data = rf_df,
+  ntree = 300,
+  mtry = 3,
+  importance = TRUE
+)
+
+library(dplyr)
+library(kableExtra)
+library(tibble)
+
+# Clean, readable labels for predictors
+rf_labels <- c(
+  "lag_any_fire_12mo"    = "Fire last year (yes/no)",
+  "lag_n_fires_12mo"     = "Number of fires last year",
+  "lag_total_acres_12mo" = "Acres burned last year",
+  "roll_fire_count_6mo"  = "Fires in past 6 months",
+  "roll_burned_area_6mo" = "Acres burned in past 6 months",
+  "season"               = "Season (all categories)",
+  "seasonspring"         = "Season: Spring",
+  "seasonsummer"         = "Season: Summer",
+  "seasonwinter"         = "Season: Winter", 
+  "seasonfall" = "Season: Fall"
+)
+
+# Extract importance and guarantee correct columns
+rf_importance <- importance(rf_model) %>%
+  as.data.frame() %>%
+  rownames_to_column("Predictor") %>%
+  mutate(
+    Predictor = rf_labels[Predictor],
+    MeanDecreaseAccuracy = ifelse(is.na(MeanDecreaseAccuracy), 0, MeanDecreaseAccuracy),
+    ImportanceLevel = case_when(
+      MeanDecreaseAccuracy > 20 ~ "***",
+      MeanDecreaseAccuracy > 10 ~ "**",
+      MeanDecreaseAccuracy > 5  ~ "*",
+      MeanDecreaseAccuracy > 1  ~ ".",
+      TRUE ~ ""
+    )
+  ) %>%
+  select(Predictor, MeanDecreaseAccuracy, MeanDecreaseGini, ImportanceLevel) %>%
+  arrange(desc(MeanDecreaseGini))
+
+# Print clean table
+rf_importance %>%
+  kable(
+    caption = "Random Forest Variable Importance",
+    digits = 3,
+    col.names = c("Predictor", "MeanDecreaseAccuracy", "MeanDecreaseGini", "Importance Level")
+  ) %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover")) %>%
+  footnote(
+    general = "Higher MeanDecreaseAccuracy means the predictor improves classification accuracy. Higher MeanDecreaseGini means the predictor improves tree split quality. Importance Level is based on MeanDecreaseAccuracy: *** >20, ** 10–20, * 5–10, . 1–5, blank = minimal importance.",
+    general_title = "How to read this table:"
+  )
+
+```
+
+### Results
+
+```{r rwa, echo=FALSE, message=FALSE, warning=FALSE}
+library(dplyr)
+library(pROC)
+library(ggplot2)
+library(randomForest)
+library(tidyr)
+
+# 1. Prepare data
+panel_complete <- panel_complete %>%
+  mutate(
+    any_fire = factor(any_fire, levels = c(0, 1)),   # ensure classification
+    date = as.Date(paste(year, month, "01", sep = "-"))
+  ) %>%
+  arrange(date)
+
+# 2. Time-aware train-test split
+train <- panel_complete %>% filter(year < 2015)
+test  <- panel_complete %>% filter(year == 2015)
+
+# Safety check
+if (nrow(test) == 0) stop("No data available for test year 2015.")
+
+# 3. Fit logistic regression
+logit_fit <- glm(
+  any_fire ~ lag_any_fire_12mo +
+             lag_n_fires_12mo +
+             lag_total_acres_12mo +
+             roll_fire_count_6mo +
+             roll_burned_area_6mo +
+             season,
+  data = train,
+  family = binomial()
+)
+
+logit_prob <- predict(logit_fit, newdata = test, type = "response")
+
+# 4. Fit random forest (classification)
+rf_fit <- randomForest(
+  any_fire ~ lag_any_fire_12mo +
+             lag_n_fires_12mo +
+             lag_total_acres_12mo +
+             roll_fire_count_6mo +
+             roll_burned_area_6mo +
+             season,
+  data = train,
+  ntree = 300,
+  mtry = 3
+)
+
+rf_prob <- predict(rf_fit, newdata = test, type = "prob")[, 2]
+
+# 5. Compute AUC for the test year
+results <- test %>%
+  mutate(
+    logit_prob = logit_prob,
+    rf_prob = rf_prob
+  ) %>%
+  summarize(
+    year = 2015,
+    auc_logit = as.numeric(roc(any_fire, logit_prob, quiet = TRUE)$auc),
+    auc_rf = as.numeric(roc(any_fire, rf_prob, quiet = TRUE)$auc)
+  )
+
+# 6. Plot AUC for the test year
+results_long <- results %>%
+  pivot_longer(cols = c(auc_logit, auc_rf),
+               names_to = "model",
+               values_to = "auc")
+
+ggplot(results_long, aes(x = factor(year), y = auc, fill = model)) +
+  geom_col(position = "dodge") +
+  labs(
+    title = "How well did each model predict wildfire occurrence in the year 2015?",
+    subtitle = "Training on 1995–2014, testing on 2015",
+    x = "Year",
+    y = "AUC",
+    fill = "Model"
+  ) +
+  theme_minimal()
+```
+
+*Coding workflow were assisted by Microsoft Copilot as allowed by instructor and signed AI contract.*
